@@ -1,8 +1,8 @@
-# DriftIR (AAAI 2027)
+# Trajectory Drift Guides Dynamic Inference for Image Restoration
 
 Official PyTorch implementation of **DriftIR**, a continuous masked-autoregressive image restoration framework with trajectory-drift-guided dynamic inference.
 
-![DriftIR framework](demo/figure2.png)
+![DriftIR framework](assets/figure2.png)
 
 ## Installation
 
