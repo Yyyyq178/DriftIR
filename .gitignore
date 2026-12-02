@@ -1,0 +1,40 @@
+# Python caches and local tooling
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+
+# Editor and operating-system files
+.vscode/
+.idea/
+.DS_Store
+
+# Local datasets, weights, and generated artifacts
+data/*
+pretrained_models/*
+outputs/*
+results/
+
+# Model and feature files
+*.pth
+*.ckpt
+*.dat
+*.safetensors
+*.npz
+*.npy
+
+# Trajectory calibration statistics used by the maintained inference path
+!pretrained_models/confidence_stats.npz
+
+# Runtime logs and experiment trackers
+*.log
+events.out.tfevents.*
+logs/
+wandb/
+
+# Archives
+*.zip
+*.tar
+*.tar.gz
