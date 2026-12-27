@@ -1,5 +1,7 @@
 # Trajectory Drift Guides Dynamic Inference for Image Restoration
 
+[![arXiv](https://img.shields.io/badge/arXiv-2612.02943-b31b1b.svg)](https://arxiv.org/abs/2612.02943)
+
 Official PyTorch implementation of **DriftIR**, a continuous masked-autoregressive image restoration framework with trajectory-drift-guided dynamic inference.
 
 ![DriftIR framework](assets/figure2.png)
@@ -9,10 +11,11 @@ Official PyTorch implementation of **DriftIR**, a continuous masked-autoregressi
 ```bash
 conda create -n driftir python=3.10 -y
 conda activate driftir
-pip install -r requirements.txt
+pip install numpy==1.26.4 setuptools==80.9.0 wheel==0.45.1 Cython==3.0.12 cmake==4.5.1
+pip install --no-build-isolation -r requirements.txt
 ```
 
-Tested on Linux with Python 3.10, PyTorch 2.9.1, and CUDA 12.8.
+Tested on Linux with Python 3.10, PyTorch 2.9.1, and CUDA 12.8. A C++ compiler is required to build InsightFace and Dlib.
 
 ## Preparation
 
@@ -64,12 +67,6 @@ CUDA_VISIBLE_DEVICES=0 DATASET=celeba NUM_ITER=64 bash scripts/infer_static.sh
 
 ## Evaluation
 
-Install the evaluation packages if needed:
-
-```bash
-pip install pyiqa insightface onnxruntime-gpu dlib
-```
-
 Evaluate the restored images using the dataset presets:
 
 ```bash
@@ -89,6 +86,20 @@ CUDA_VISIBLE_DEVICES=0,1 NUM_GPUS=2 HR_DATA_PATH=data/training bash scripts/trai
 ```
 
 Checkpoints are saved to `outputs/checkpoints/driftir_large/`. To resume from a saved training checkpoint, pass `RESUME=<path>` (see [scripts/train.sh](scripts/train.sh)).
+
+## Citation
+
+```bibtex
+@misc{yu2026trajectorydrift,
+  title         = {Trajectory Drift Guides Dynamic Inference for Image Restoration},
+  author        = {Yu, Qi and Wu, Hanlin and Sun, Xiaohui},
+  year          = {2026},
+  eprint        = {2612.02943},
+  archivePrefix = {arXiv},
+  primaryClass  = {cs.CV},
+  url           = {https://arxiv.org/abs/2612.02943},
+}
+```
 
 ## License
 

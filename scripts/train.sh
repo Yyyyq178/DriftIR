@@ -45,7 +45,7 @@ args=(
     --num_workers "$NUM_WORKERS"
     --seed "$SEED"
     --lr "$LR"
-    --sche lin0
+    --sche cos
     --warmup_epochs "$WARMUP_EPOCHS"
     --wp 0.03
     --wp0 0.005

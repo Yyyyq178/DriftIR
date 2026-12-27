@@ -1,22 +1,22 @@
-"""Alternative proposal-ranking samplers separated from the main DriftIR pipeline.
+"""Matched-count ranking comparisons using the current DriftIR checkpoint.
 
-Provides the comparison baselines evaluated in Table 2 of the main paper and
-Table 7 of the supplementary material:
+Only the trajectory reference decides how many tokens each image commits.
+The alternatives rank their own proposals at the same per-round counts:
   - ``attention_entropy``: Shannon entropy of the final decoder self-attention map.
   - ``lr_latent_consistency``: Cosine disagreement between predicted x0 and LR latents.
   - ``log_variance``: Mean predicted reverse-diffusion log-variance.
-  - ``learned_predictor``: Auxiliary convolutional error predictor on LR latents.
 """
 
-import math
-from typing import Optional, Sequence, Set, Tuple, Union
+from contextlib import nullcontext
+from typing import Optional, Sequence, Set, Tuple
 
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
 
-from models.mar import MAR, apply_rotary_emb, get_2d_sincos_pos_embed_torch
-from models.trajectory_drift import parse_trajectory_window
+from models.mar import MAR, apply_rotary_emb
+
+
+RANKINGS = ("attention_entropy", "lr_latent_consistency", "log_variance")
 
 
 class LRLatentConsistencyAccumulator:
@@ -59,9 +59,7 @@ class LRLatentConsistencyAccumulator:
 
     def finalize(self) -> torch.Tensor:
         if self.score_accum is None or self.cnt == 0:
-            return torch.zeros(
-                self.target_features.shape[:-1], device=self.target_features.device
-            )
+            raise RuntimeError("No predicted-clean estimates in the scoring window")
         return self.score_accum / max(self.cnt, 1)
 
 
@@ -93,142 +91,29 @@ class LogVarianceAccumulator:
 
     def finalize(self) -> torch.Tensor:
         if self.score_accum is None or self.cnt == 0:
-            return torch.zeros(0)
+            raise RuntimeError("No log variances in the scoring window")
         return self.score_accum / max(self.cnt, 1)
 
 
-class LRErrorPredictor(nn.Module):
-    """Auxiliary convolutional predictor estimating per-token error from LR latents."""
-
-    def __init__(self, in_channels: int = 16, hidden_dim: int = 64):
-        super().__init__()
-        self.net = nn.Sequential(
-            nn.Conv2d(in_channels, hidden_dim, 3, 1, 1),
-            nn.GroupNorm(8, hidden_dim),
-            nn.SiLU(),
-            nn.Conv2d(hidden_dim, hidden_dim, 3, 1, 1),
-            nn.GroupNorm(8, hidden_dim),
-            nn.SiLU(),
-            nn.Conv2d(hidden_dim, hidden_dim, 3, 1, 1),
-            nn.GroupNorm(8, hidden_dim),
-            nn.SiLU(),
-            nn.Conv2d(hidden_dim, 1, 1),
-            nn.ReLU(),
-        )
-
-    def forward(self, lr_latent: torch.Tensor) -> torch.Tensor:
-        return self.net(lr_latent)
-
-
-def load_error_predictor(
-    ckpt_path: str, in_channels: int = 16, device: Union[str, torch.device] = "cuda"
-) -> LRErrorPredictor:
-    """Load a trained auxiliary error predictor for ablation evaluation."""
-    predictor = LRErrorPredictor(in_channels=in_channels)
-    state = torch.load(ckpt_path, map_location="cpu")
-    predictor.load_state_dict(state)
-    predictor.eval()
-    return predictor.to(device)
-
-
-def _forward_decoder_with_entropy(
-    model: MAR,
-    x: torch.Tensor,
-    mask: torch.Tensor,
-    shape_hr: Tuple[int, int],
-    shape_lr: Tuple[int, int],
-    cond_tokens: Optional[torch.Tensor] = None,
-    gate_multiplier: float = 1.0,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Run ``model``'s decoder and compute final-block self-attention Shannon entropy."""
-    x = model.decoder_embed(x)
-    num_lr_tokens = shape_lr[0] * shape_lr[1]
-    bsz = x.shape[0]
-    embed_dim = x.shape[-1]
-    num_heads = model.decoder_blocks[0].attn.num_heads
-    head_dim = embed_dim // num_heads
-
-    mask_with_buffer = torch.cat(
-        [torch.zeros(bsz, num_lr_tokens, device=x.device), mask], dim=1
-    )
-    mask_tokens = model.mask_token.repeat(bsz, mask_with_buffer.shape[1], 1).to(x.dtype)
-    x_after_pad = mask_tokens.clone()
-    keep_indices = (1 - mask_with_buffer).nonzero(as_tuple=True)
-    x_after_pad[keep_indices] = x.reshape(-1, embed_dim)
-    x = x_after_pad
-
+def _attention_entropy(model: MAR, qkv: torch.Tensor) -> torch.Tensor:
+    """Read the conditional Q/K without changing the decoder's attention output."""
+    attn = model.decoder_blocks[-1].attn
+    _, length, width = qkv.shape
+    head_dim = width // (3 * attn.num_heads)
+    # Each call processes one image, optionally preceded by its CFG null branch.
+    q, k, _ = qkv[-1:].reshape(1, length, 3, attn.num_heads, head_dim).unbind(2)
     if model.use_rope:
-        freqs_cis_full = model.get_rope_freqs(shape_hr, shape_lr, x.device, head_dim)
-        freqs_cis_full = freqs_cis_full.repeat(bsz, 1, 1)
-    else:
-        freqs_cis_full = None
-        x = x + model.decoder_pos_embed_learned[:, : x.shape[1], :]
+        grid = (model.seq_h, model.seq_w)
+        freqs = model.get_rope_freqs(grid, grid, q.device, head_dim)
+        q, k = apply_rotary_emb(q, k, freqs)
 
-    freqs_cis_lr = freqs_cis_full[:, :num_lr_tokens] if freqs_cis_full is not None else None
-    last_idx = len(model.decoder_blocks) - 1
-    entropy = None
-
-    for idx, block in enumerate(model.decoder_blocks):
-        if idx < last_idx:
-            x = block(
-                x,
-                freqs_cis=freqs_cis_full,
-                cond_tokens=cond_tokens,
-                gate_multiplier=gate_multiplier,
-                cross_attn_freqs_q=freqs_cis_full,
-                cross_attn_freqs_k=freqs_cis_lr,
-            )
-            continue
-
-        # Explicit attention materialization for final-block Shannon entropy (Eqs. 10-11).
-        h_norm = block.norm1(x)
-        seq_len = h_norm.shape[1]
-        qkv = (
-            block.attn.qkv(h_norm)
-            .reshape(bsz, seq_len, 3, block.attn.num_heads, embed_dim // block.attn.num_heads)
-            .permute(2, 0, 3, 1, 4)
-        )
-        q, k, v = qkv[0], qkv[1], qkv[2]
-        if freqs_cis_full is not None:
-            q = q.transpose(1, 2)
-            k = k.transpose(1, 2)
-            q, k = apply_rotary_emb(q, k, freqs_cis_full)
-            q = q.transpose(1, 2)
-            k = k.transpose(1, 2)
-
-        attn_logits = (q.float() @ k.float().transpose(-2, -1)) * block.attn.scale
-        attn_probs = attn_logits.softmax(dim=-1)
-        entropy = -(attn_probs * torch.log(attn_probs + 1e-10)).sum(dim=-1).mean(dim=1)
-
-        attn_out = (attn_probs.to(q.dtype) @ v).transpose(1, 2).reshape(bsz, seq_len, embed_dim)
-        attn_out = block.attn.proj_drop(block.attn.proj(attn_out))
-        x = x + block.drop_path(attn_out)
-        x = x + block.drop_path(block.mlp(block.norm2(x)))
-        if block.cross_attn is not None and cond_tokens is not None:
-            gm = (
-                gate_multiplier
-                if torch.is_tensor(gate_multiplier)
-                else x.new_tensor(gate_multiplier)
-            )
-            cross_out = block.cross_attn(
-                block.norm_cross(x),
-                cond_tokens=cond_tokens,
-                freqs_cis_q=freqs_cis_full,
-                freqs_cis_k=freqs_cis_lr,
-            )
-            x = x + block.drop_path(cross_out) * gm * block.lr_inject_gate
-
-    x = model.decoder_norm(x)[:, num_lr_tokens:]
-    entropy_hr = entropy[:, num_lr_tokens:]
-    pos_embed = get_2d_sincos_pos_embed_torch(
-        model.decoder_embed.out_features,
-        shape_hr,
-        shape_lr,
-        x.device,
-        base_size=model.seq_h,
-    )
-    pos_embed_hr = pos_embed[:, num_lr_tokens:, :].expand(bsz, -1, -1)
-    return x, pos_embed_hr, entropy_hr
+    # Restoration queries attend to both LQ and restoration keys (Eqs. 10-11).
+    q = q[:, -model.seq_len:].transpose(1, 2)
+    k = k.transpose(1, 2)
+    with torch.autocast(device_type=q.device.type, enabled=False):
+        logits = (q.float() @ k.float().transpose(-2, -1)) * attn.scale
+        probs = logits.softmax(dim=-1)
+        return -(probs * torch.log(probs + 1e-10)).sum(dim=-1).mean(dim=1)
 
 
 def _run_transformer(
@@ -280,40 +165,48 @@ def _run_transformer(
     return z_cond, pos_cond, z_uncond
 
 
+def _commit_schedule(round_stats, batch_size, num_tokens):
+    """Expand active-only reference records to counts indexed by original batch row."""
+    remaining = [num_tokens] * batch_size
+    schedule = []
+    for r, record in enumerate(round_stats):
+        active = [i for i, n in enumerate(remaining) if n > 0]
+        counts = record["accepted_counts"]
+        if (not active or record["round"] != r or len(counts) != len(active)
+                or record["active_counts"] != [remaining[i] for i in active]):
+            raise ValueError(f"Invalid active set at round {r}")
+        row = [0] * batch_size
+        for i, count in zip(active, counts):
+            if not isinstance(count, int) or not 0 <= count <= remaining[i]:
+                raise ValueError(f"Invalid commit count for image {i} at round {r}: {count}")
+            row[i] = count
+            remaining[i] -= count
+        if not any(row):
+            raise ValueError(f"No progress at round {r}")
+        schedule.append(row)
+    if any(remaining):
+        raise ValueError("Incomplete trajectory reference")
+    return schedule
+
+
+@torch.no_grad()
 def sample_tokens_ablation(
     model: MAR,
     bsz: int,
     x_lr: torch.Tensor,
-    method: str = "attention_entropy",
+    method: str,
+    *,
+    reference_rounds: Sequence[dict],
     temperature: float = 0.95,
     cfg_scale: float = 1.0,
-    threshold_start: float = 0.5,
-    threshold_end: float = 2.0,
-    ramp_rounds: float = 5.0,
-    min_commit_fraction: float = 0.05,
-    min_commit_scope: str = "per_image",
-    window: str = "20:10",
-    error_predictor: Optional[LRErrorPredictor] = None,
     gate_multiplier: float = 1.0,
 ) -> Tuple[torch.Tensor, dict]:
-    """Run commit-remask sampling using an alternative ablation ranking policy.
-
-    Args:
-        model: Trained ``MAR`` instance.
-        bsz: Batch size.
-        x_lr: Scaled LR latent tensor ``[B, C, H, W]``.
-        method: One of ``"attention_entropy"``, ``"lr_latent_consistency"``,
-            ``"log_variance"``, or ``"learned_predictor"``.
-    """
-    if method not in {
-        "attention_entropy",
-        "lr_latent_consistency",
-        "log_variance",
-        "learned_predictor",
-    }:
+    """Replay counts, not token IDs, from the same batch's trajectory round_stats."""
+    if method not in RANKINGS:
         raise ValueError(f"Unsupported ablation method: {method}")
-    if method == "learned_predictor" and error_predictor is None:
-        raise ValueError("error_predictor must be provided for learned_predictor mode")
+    if bsz != x_lr.shape[0]:
+        raise ValueError("Reference and input batch sizes must match")
+    schedule = _commit_schedule(reference_rounds, bsz, model.seq_len)
 
     use_cfg = cfg_scale is not None and cfg_scale > 1.0
     shape_lr = (model.seq_h, model.seq_w)
@@ -333,16 +226,14 @@ def sample_tokens_ablation(
     mask = torch.ones(bsz, num_hr_tokens, device=device)
     tokens = torch.zeros(bsz, num_hr_tokens, model.token_embed_dim, device=device)
 
-    window_steps = parse_trajectory_window(window, model.diffloss.gen_diffusion.num_timesteps)
+    window_steps = model._get_trajectory_window()
     if not window_steps:
         window_steps = list(range(model.diffloss.gen_diffusion.num_timesteps))
 
     unfinished_batch_mask = torch.ones(bsz, dtype=torch.bool, device=device)
     steps_per_image = torch.zeros(bsz, dtype=torch.long, device=device)
     round_stats = []
-    round_idx = 0
-
-    while unfinished_batch_mask.any():
+    for round_idx, counts in enumerate(schedule):
         active_indices = torch.nonzero(unfinished_batch_mask).squeeze(1)
         curr_bsz_active = active_indices.shape[0]
 
@@ -360,25 +251,15 @@ def sample_tokens_ablation(
         )
 
         z_list, pos_list, z_uncond_list, ent_list = [], [], [], []
-        for i in range(curr_bsz_active):
-            if method == "attention_entropy":
-                if use_cfg:
-                    t_cat = torch.cat([tokens_active[i : i + 1], tokens_active[i : i + 1]], dim=0)
-                    m_cat = torch.cat([mask_active[i : i + 1], mask_active[i : i + 1]], dim=0)
-                    lr_cat = torch.cat([lr_uncond_active[i : i + 1], lr_tokens_active[i : i + 1]], dim=0)
-                    ce_cat = torch.cat([cond_enc_uncond_active[i : i + 1], cond_enc_active[i : i + 1]], dim=0) if cond_enc_active is not None else None
-                    cd_cat = torch.cat([cond_dec_uncond_active[i : i + 1], cond_dec_active[i : i + 1]], dim=0) if cond_dec_active is not None else None
-                    x_enc = model.forward_mae_encoder(t_cat, m_cat, lr_cat, shape_hr, shape_lr, cond_tokens=ce_cat, gate_multiplier=gate_multiplier)
-                    z_cat, pos_cat, ent_cat = _forward_decoder_with_entropy(model, x_enc, m_cat, shape_hr, shape_lr, cond_tokens=cd_cat, gate_multiplier=gate_multiplier)
-                    z_uncond_i, z_i = z_cat.chunk(2, dim=0)
-                    pos_i = pos_cat.chunk(2, dim=0)[1]
-                    ent_i = ent_cat.chunk(2, dim=0)[1]
-                else:
-                    x_enc = model.forward_mae_encoder(tokens_active[i : i + 1], mask_active[i : i + 1], lr_tokens_active[i : i + 1], shape_hr, shape_lr, cond_tokens=cond_enc_active[i : i + 1] if cond_enc_active is not None else None, gate_multiplier=gate_multiplier)
-                    z_i, pos_i, ent_i = _forward_decoder_with_entropy(model, x_enc, mask_active[i : i + 1], shape_hr, shape_lr, cond_tokens=cond_dec_active[i : i + 1] if cond_dec_active is not None else None, gate_multiplier=gate_multiplier)
-                    z_uncond_i = None
-                ent_list.append(ent_i)
-            else:
+
+        def collect_entropy(module, inputs, qkv):
+            ent_list.append(_attention_entropy(model, qkv))
+
+        hook = nullcontext()
+        if method == "attention_entropy":
+            hook = model.decoder_blocks[-1].attn.qkv.register_forward_hook(collect_entropy)
+        with hook:
+            for i in range(curr_bsz_active):
                 z_i, pos_i, z_uncond_i = _run_transformer(
                     model,
                     tokens_active[i : i + 1],
@@ -394,10 +275,10 @@ def sample_tokens_ablation(
                     gate_multiplier,
                     use_cfg,
                 )
-            z_list.append(z_i)
-            pos_list.append(pos_i)
-            if use_cfg:
-                z_uncond_list.append(z_uncond_i)
+                z_list.append(z_i)
+                pos_list.append(pos_i)
+                if use_cfg:
+                    z_uncond_list.append(z_uncond_i)
 
         z_active = torch.cat(z_list, dim=0)
         pos_active = torch.cat(pos_list, dim=0)
@@ -405,9 +286,6 @@ def sample_tokens_ablation(
         entropy_active = torch.cat(ent_list, dim=0) if method == "attention_entropy" else None
 
         indices_to_pred = mask_active.bool().nonzero(as_tuple=True)
-        if indices_to_pred[0].numel() == 0:
-            unfinished_batch_mask[active_indices] = False
-            continue
 
         z_cond = z_active[indices_to_pred] + pos_active[indices_to_pred]
         z_cond_uncond = (
@@ -416,15 +294,7 @@ def sample_tokens_ablation(
             else None
         )
 
-        if method == "learned_predictor":
-            sampled_tokens = model.diffloss.sample(
-                z_cond, temperature, cfg_scale=cfg_scale, z_uncond=z_cond_uncond
-            )
-            lr_map = model.unpatchify(lr_tokens_active, shape=shape_lr)
-            with torch.no_grad():
-                pred_error_map = error_predictor(lr_map)
-            scores = pred_error_map.flatten(2).squeeze(1)[indices_to_pred]
-        elif method == "attention_entropy":
+        if method == "attention_entropy":
             sampled_tokens = model.diffloss.sample(
                 z_cond, temperature, cfg_scale=cfg_scale, z_uncond=z_cond_uncond
             )
@@ -446,34 +316,16 @@ def sample_tokens_ablation(
                 z_uncond=z_cond_uncond,
             )
 
-        if scores is None or scores.numel() == 0:
-            scores = torch.zeros(z_cond.shape[0], device=z_cond.device)
+        if scores is None or scores.numel() != z_cond.shape[0] or not torch.isfinite(scores).all():
+            raise RuntimeError(f"{method}: invalid proposal scores at round {round_idx}")
 
         scores_flat = scores.reshape(-1)
-        progress_ratio = min(round_idx / ramp_rounds, 1.0)
-        current_threshold = threshold_start + (threshold_end - threshold_start) * progress_ratio
-        pass_mask_flat = scores_flat < current_threshold
-
-        if min_commit_scope == "global":
-            safety_min = min(
-                scores_flat.shape[0],
-                max(1, math.ceil(curr_bsz_active * model.seq_len * min_commit_fraction)),
-            )
-            if pass_mask_flat.sum().item() < safety_min:
-                topk = torch.topk(scores_flat, k=safety_min, largest=False)
-                pass_mask_flat[topk.indices] = True
-        else:
-            for local_image in range(curr_bsz_active):
-                local_positions = torch.nonzero(
-                    indices_to_pred[0] == local_image, as_tuple=False
-                ).flatten()
-                safety_min = min(
-                    local_positions.numel(),
-                    max(1, math.ceil(model.seq_len * min_commit_fraction)),
-                )
-                if pass_mask_flat[local_positions].sum().item() < safety_min:
-                    topk = torch.topk(scores_flat[local_positions], k=safety_min, largest=False)
-                    pass_mask_flat[local_positions[topk.indices]] = True
+        pass_mask_flat = torch.zeros_like(scores_flat, dtype=torch.bool)
+        for local, image in enumerate(active_indices.tolist()):
+            positions = (indices_to_pred[0] == local).nonzero(as_tuple=True)[0]
+            k = counts[image]
+            chosen = torch.topk(scores_flat[positions], k=k, largest=False).indices
+            pass_mask_flat[positions[chosen]] = True
 
         fail_mask_flat = ~pass_mask_flat
         round_stats.append(
@@ -486,6 +338,9 @@ def sample_tokens_ablation(
                 ],
             }
         )
+
+        if round_stats[-1] != reference_rounds[round_idx]:
+            raise RuntimeError(f"{method}: commit counts differ at round {round_idx}")
 
         pass_indices = (indices_to_pred[0][pass_mask_flat], indices_to_pred[1][pass_mask_flat])
         fail_indices = (indices_to_pred[0][fail_mask_flat], indices_to_pred[1][fail_mask_flat])
@@ -504,11 +359,101 @@ def sample_tokens_ablation(
             steps_per_image[completed_global] = round_idx + 1
             unfinished_batch_mask[completed_global] = False
 
-        round_idx += 1
-
-    steps_per_image[steps_per_image == 0] = round_idx
     return model.unpatchify(tokens, shape=shape_hr), {
         "steps_per_image": steps_per_image,
-        "rounds_batch_max": round_idx,
+        "rounds_batch_max": len(schedule),
         "round_stats": round_stats,
     }
+
+
+@torch.no_grad()
+def sample_matched_batch(model: MAR, x_lr: torch.Tensor, temperature=0.95, cfg_scale=1.0):
+    """Run trajectory once, then replay its count and proposal-noise budgets."""
+    if model.training or not model.use_dynamic_inference:
+        raise ValueError("Matched-count comparisons require a dynamic model in eval mode")
+
+    args = dict(bsz=len(x_lr), x_lr=x_lr, temperature=temperature, cfg_scale=cfg_scale)
+    rng = torch.cuda.default_generators[x_lr.device.index] if x_lr.is_cuda else torch.default_generator
+    start = rng.get_state()
+    latent, reference = model.sample_tokens(**args, return_sampling_stats=True)
+    end = rng.get_state()
+    results = {"trajectory": (latent, reference)}
+
+    # Identical active counts give identical noise shapes. Leave the caller's RNG
+    # exactly where the reference alone would have left it for the next batch.
+    with torch.random.fork_rng(devices=[x_lr.device] if x_lr.is_cuda else []):
+        for method in RANKINGS:
+            rng.set_state(start)
+            latent, stats = sample_tokens_ablation(
+                model, **args, method=method, reference_rounds=reference["round_stats"]
+            )
+            if not torch.equal(stats["steps_per_image"], reference["steps_per_image"]):
+                raise RuntimeError(f"{method}: completion rounds differ from trajectory")
+            if not torch.equal(rng.get_state(), end):
+                raise RuntimeError(f"{method}: proposal noise consumption differs from trajectory")
+            results[method] = (latent, stats)
+    return results
+
+
+@torch.no_grad()
+def main():
+    """Run the matched-count comparison with the released EMA model."""
+    import argparse
+    import csv
+    from pathlib import Path
+
+    import cv2
+    from torch.utils.data import DataLoader
+
+    from dataset.dataset_paired import SingleLRDataset
+    from models.mar import mar_large
+    from models.vae import AutoencoderKL
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--lr_data_path", default="data/datasets/CelebA-Test/LR")
+    parser.add_argument("--checkpoint", default="pretrained_models/driftir_large.pth")
+    parser.add_argument("--vae_path", default="pretrained_models/kl16.ckpt")
+    parser.add_argument("--output_dir", type=Path, default=Path("outputs/matched_count"))
+    parser.add_argument("--eval_bsz", type=int, default=16)
+    parser.add_argument("--seed", type=int, default=1)
+    args = parser.parse_args()
+
+    dataset = SingleLRDataset(args.lr_data_path, img_size=512)
+    if not dataset or len({Path(f).stem for f in dataset.lr_files}) != len(dataset):
+        raise ValueError("Expected a nonempty LR dataset with unique filename stems")
+    loader = DataLoader(dataset, batch_size=args.eval_bsz, shuffle=False, num_workers=4)
+    torch.manual_seed(args.seed)
+    vae = AutoencoderKL(embed_dim=16, ch_mult=(1, 1, 2, 2, 4), ckpt_path=args.vae_path).cuda().eval()
+    model = mar_large()
+    model.load_state_dict(torch.load(args.checkpoint, map_location="cpu", weights_only=True)["model_ema"])
+    model.cuda().eval()
+
+    args.output_dir.mkdir(parents=True, exist_ok=False)
+    for method in ("trajectory", *RANKINGS):
+        (args.output_dir / method).mkdir()
+    with (args.output_dir / "counts.csv").open("w", newline="", encoding="utf-8") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(["filename", "method", "round", "active", "committed"])
+        for batch, (_, lr, names) in enumerate(loader):
+            x_lr = vae.encode(lr.cuda()).sample().mul_(0.2325)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                results = sample_matched_batch(model, x_lr)
+                for method, (latent, stats) in results.items():
+                    images = ((vae.decode(latent / 0.2325) + 1) / 2).clamp(0, 1).float()
+                    images = (images * 255).byte().cpu().permute(0, 2, 3, 1).numpy()
+                    schedule = _commit_schedule(stats["round_stats"], len(names), model.seq_len)
+                    for i, name in enumerate(names):
+                        path = args.output_dir / method / (Path(name).stem + ".png")
+                        if not cv2.imwrite(str(path), cv2.cvtColor(images[i], cv2.COLOR_RGB2BGR)):
+                            raise OSError(f"Failed to write {path}")
+                        active = model.seq_len
+                        for r, counts in enumerate(schedule, start=1):
+                            writer.writerow([name, method, r, active, counts[i]])
+                            active -= counts[i]
+                            if active == 0:
+                                break
+            print(f"Verified matched counts for batch {batch + 1}/{len(loader)}")
+
+
+if __name__ == "__main__":
+    main()

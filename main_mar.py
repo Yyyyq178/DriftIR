@@ -147,7 +147,7 @@ def get_args_parser():
     train_group.add_argument('--save_last_freq', type=int, default=5, help='Epoch interval for saving checkpoint-last.pth')
     train_group.add_argument('--grad_checkpointing', action='store_true')
     train_group.add_argument('--lr', type=float, default=5e-4, help='Peak learning rate')
-    train_group.add_argument('--sche', type=str, default='lin0', help='LR schedule (lin0, cos, lin, exp, etc.)')
+    train_group.add_argument('--sche', type=str, default='cos', help='LR schedule (cos, lin0, lin, exp, etc.)')
     train_group.add_argument('--warmup_epochs', type=int, default=30, help='Number of warmup epochs')
     train_group.add_argument('--wp', type=float, default=0.03, help='Warmup ratio when warmup_epochs is 0')
     train_group.add_argument('--wp0', type=float, default=0.005, help='Initial LR ratio relative to peak')

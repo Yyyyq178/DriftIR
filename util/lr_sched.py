@@ -11,7 +11,7 @@ def adjust_learning_rate(optimizer, epoch, args):
     peak_lr = args.lr
     wp0 = getattr(args, 'wp0', 0.005)
     wpe = getattr(args, 'wpe', 0.01)
-    sche_type = getattr(args, 'sche', 'lin0')
+    sche_type = getattr(args, 'sche', 'cos')
     
     wd = args.weight_decay
     wd_end = getattr(args, 'weight_decay_end', wd)
